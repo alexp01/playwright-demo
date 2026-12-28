@@ -1,0 +1,54 @@
+// Pipeline for the Jenkins running on this Mac (no Docker).
+// Job type: "Pipeline script from SCM" -> GitHub repo, Script Path: Jenkinsfile.local
+// Jenkins checks out the repo, installs dependencies, runs the tests and publishes the Allure report.
+// For a real CI server (with Docker) use ./Jenkinsfile instead.
+pipeline {
+    agent any
+
+    triggers {
+        // Check GitHub every ~5 minutes; build only if there are new commits.
+        // (A local Jenkins on localhost cannot receive GitHub webhooks.)
+        pollSCM('H/5 * * * *')
+        // Plus a daily run at 06:00 (Paris time), even without changes.
+        cron('''TZ=Europe/Paris
+0 6 * * *''')
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+    }
+
+    environment {
+        // Jenkins (started by Homebrew) does not load your shell profile, so give it Node (nvm) and Homebrew.
+        PATH = "/Users/alexandrupostole/.nvm/versions/node/v22.11.0/bin:/opt/homebrew/bin:${env.PATH}"
+        // Zscaler: let Node trust the company proxy certificate (needed by test3's route.fetch()).
+        NODE_EXTRA_CA_CERTS = '/Users/alexandrupostole/.zscaler-root.pem'
+        // Java used by the Allure command-line tool.
+        JAVA_HOME = '/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home'
+        PLAYWRIGHT_HTML_OPEN = 'never'
+    }
+
+    stages {
+        stage('Test') {
+            steps {
+                sh 'rm -rf allure-results'
+                sh 'node -v && npm ci && npx playwright --version'
+                sh 'npx playwright test tests/shop.spec.ts'
+            }
+        }
+    }
+
+    post {
+        always {
+            archiveArtifacts artifacts: 'playwright-report/**', allowEmptyArchive: true
+            // Allure Jenkins plugin: adds "Allure Report" link + trend chart to the build/job page.
+            allure includeProperties: false, results: [[path: 'allure-results']]
+            script {
+                def allureUrl = "${env.BUILD_URL}allure/"
+                echo "Allure report: ${allureUrl}"
+                currentBuild.description = "<a href='${allureUrl}'>Allure report</a>"
+            }
+        }
+    }
+}
