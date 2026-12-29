@@ -27,6 +27,17 @@ jobs:
         name: playwright-report
         path: playwright-report/
         retention-days: 30
+    # Bring back the results of the previous runs, so the report can show the trend.
+    - name: Restore Allure history
+      if: ${{ !cancelled() }}
+      run: |
+        if git ls-remote --exit-code --heads origin allure-history > /dev/null; then
+          git fetch --depth=1 origin allure-history
+          git show FETCH_HEAD:history.jsonl > history.jsonl
+          echo "Previous runs found: $(wc -l < history.jsonl)"
+        else
+          echo "No history yet: this is the first run."
+        fi
     - name: Generate Allure report
       if: ${{ !cancelled() }}
       run: npm run allure:generate
@@ -36,6 +47,13 @@ jobs:
         name: allure-report
         path: allure-report/
         retention-days: 30
+    # Hand the updated history to the save-history job below.
+    - uses: actions/upload-artifact@v4
+      if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+      with:
+        name: allure-history
+        path: history.jsonl
+        retention-days: 7
     # Package the Allure report for GitHub Pages (published by the deploy-report job below).
     - uses: actions/upload-pages-artifact@v3
       if: ${{ !cancelled() && github.event_name != 'pull_request' }}
@@ -64,3 +82,48 @@ jobs:
       run: |
         echo "## Allure report" >> "$GITHUB_STEP_SUMMARY"
         echo "${{ steps.deployment.outputs.page_url }}" >> "$GITHUB_STEP_SUMMARY"
+
+  # Adds this run to the "allure-history" branch, even when tests fail, so the next report can show it.
+  # Separate job: only this one is allowed to write to the repo.
+  save-history:
+    needs: test
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        name: allure-history
+        path: ${{ runner.temp }}/allure-history
+    - name: Save Allure history
+      env:
+        NEW_HISTORY: ${{ runner.temp }}/allure-history/history.jsonl
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        tail -n 1 "$NEW_HISTORY" > "$RUNNER_TEMP/this-run.jsonl"
+        # Retry in case another run saved its history at the same moment.
+        for attempt in 1 2 3 4 5; do
+          if git ls-remote --exit-code --heads origin allure-history > /dev/null; then
+            git fetch --depth=1 origin allure-history
+            git checkout --force -B allure-history FETCH_HEAD
+          else
+            git checkout --orphan allure-history
+            git rm -rf --quiet .
+            touch history.jsonl
+          fi
+          if grep -qxFf "$RUNNER_TEMP/this-run.jsonl" history.jsonl; then
+            echo "This run is already saved."
+            exit 0
+          fi
+          cat history.jsonl "$RUNNER_TEMP/this-run.jsonl" | tail -n 100 > "$RUNNER_TEMP/merged.jsonl"
+          mv "$RUNNER_TEMP/merged.jsonl" history.jsonl
+          git add --force history.jsonl
+          git commit --quiet -m "Allure history: run $GITHUB_RUN_NUMBER"
+          git push origin allure-history && exit 0
+          sleep $((attempt * 3))
+        done
+        echo "Could not save the Allure history." >&2
+        exit 1
